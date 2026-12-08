@@ -1,0 +1,17 @@
+services:
+  apng-inspector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apng-inspector:1.0.0
+    container_name: apng-inspector
+    ports:
+      - "8000:8000"
+    volumes:
+      # 随仓库附带的正常 / 截断 / 坏帧还原 / 坏签名样片，只读挂载。
+      - ./samples:/app/samples:ro
+    environment:
+      - APNG_STATIC_DIR=/app/static
+      - APNG_SAMPLES_DIR=/app/samples
+      - APNG_MAX_UPLOAD_BYTES=33554432
+    restart: unless-stopped

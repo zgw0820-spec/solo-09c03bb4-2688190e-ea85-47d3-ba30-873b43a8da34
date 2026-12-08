@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>APNG 验片台 · 受损样片帧核查</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◈</span>
+      <div>
+        <h1>APNG 验片台</h1>
+        <p class="subtitle">按原帧号跳看整幅合成 PNG 与缺损原因 · 未知区域随 APNG dispose 规则更新</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="healthDot" class="health-dot" title="服务状态"></span>
+      <span id="healthText" class="health-text">连接中…</span>
+    </div>
+  </header>
+
+  <section class="toolbar">
+    <label class="upload-btn" for="fileInput">
+      <input id="fileInput" type="file" accept=".apng,.png,image/apng,image/png" hidden />
+      <span class="btn-primary">上传 APNG 样片</span>
+    </label>
+    <button id="reloadBtn" class="btn-ghost" type="button" title="重新加载当前报告">刷新报告</button>
+    <div class="samples" id="sampleBar">
+      <span class="samples-label">内置样片：</span>
+      <span id="sampleButtons" class="sample-buttons"><span class="muted">加载中…</span></span>
+    </div>
+  </section>
+
+  <div id="errorBanner" class="error-banner" hidden>
+    <div class="error-body">
+      <strong id="errorCode">错误</strong>
+      <span id="errorMessage"></span>
+    </div>
+    <button id="errorClose" class="icon-btn" type="button" aria-label="关闭错误提示">×</button>
+  </div>
+
+  <main id="workspace" class="workspace" hidden>
+    <aside class="sidebar left">
+      <section class="card navigator-card">
+        <h2>帧导航 <span class="hint">原帧号从 0 起，含默认首帧</span></h2>
+        <div class="jump-row">
+          <button id="prevFrame" class="btn-nav" type="button" title="上一帧（←）">←</button>
+          <input id="frameJump" type="number" min="0" step="1" inputmode="numeric" aria-label="输入原帧号" />
+          <button id="jumpBtn" class="btn-nav wide" type="button">跳帧</button>
+          <button id="nextFrame" class="btn-nav" type="button" title="下一帧（→）">→</button>
+        </div>
+        <p class="jump-hint">当前 <b id="currentFrameLabel">#0</b> / 共 <b id="totalFramesLabel">0</b> 帧 · 可按 ← → 翻帧</p>
+        <div id="frameList" class="frame-list" role="listbox" aria-label="帧列表"></div>
+      </section>
+
+      <section class="card summary-card">
+        <h2>文件信息</h2>
+        <dl id="fileSummary" class="summary-dl"></dl>
+      </section>
+    </aside>
+
+    <section class="stage-col">
+      <section class="card viewer-card">
+        <div class="viewer-toolbar">
+          <div class="seg" role="tablist" aria-label="画布状态">
+            <button id="modeDisplay" class="seg-btn active" type="button" data-mode="display">播放态整幅</button>
+            <button id="modePost" class="seg-btn" type="button" data-mode="post">还原后画布</button>
+          </div>
+          <label class="check"><input id="toggleMask" type="checkbox" checked /> 未知区域框</label>
+          <label class="check"><input id="toggleFrame" type="checkbox" checked /> 本帧区域框</label>
+          <a id="rawFrameLink" class="btn-ghost small" href="#" target="_blank" rel="noopener">本帧原始像素 PNG</a>
+        </div>
+        <div id="stage" class="stage">
+          <div id="stageSpinner" class="spinner" hidden></div>
+          <div id="imgWrap" class="img-wrap">
+            <img id="previewImg" alt="当前帧合成预览" />
+            <svg id="overlaySvg" class="overlay-svg" preserveAspectRatio="none" aria-hidden="true">
+              <g id="overlayRects"></g>
+            </svg>
+          </div>
+          <p id="stageEmpty" class="stage-empty">选择左侧帧号开始核查</p>
+        </div>
+        <div id="frameCaption" class="frame-caption"></div>
+      </section>
+
+      <section class="card diagnose-card" id="diagnoseCard">
+        <h2>缺损诊断</h2>
+        <div id="diagnoseBody"></div>
+      </section>
+    </section>
+
+    <aside class="sidebar right">
+      <section class="card">
+        <h2>当前视图未知区域</h2>
+        <div id="unknownList" class="rect-list"></div>
+      </section>
+      <section class="card">
+        <h2>问题帧清单 <span id="problemCount" class="badge-count">0</span></h2>
+        <div id="problemList" class="problem-list"></div>
+      </section>
+      <section class="card">
+        <h2>样片叙事提示</h2>
+        <div id="narrativeHint" class="narrative"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>引擎：自研 APNG 分块/CRC/zlib/PNG 滤波校验 + APNG dispose 合成；Pillow 编码预览。</span>
+    <span>容器级错误（签名/截断）整份报错；帧级像素块失败仅标记该帧区域为未知。</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
