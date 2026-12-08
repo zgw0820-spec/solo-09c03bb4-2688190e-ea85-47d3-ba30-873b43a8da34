@@ -10,6 +10,7 @@ import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -27,11 +28,27 @@ SAMPLES_DIR = Path(os.environ.get("APNG_SAMPLES_DIR", str(BASE_DIR / "samples"))
 MAX_UPLOAD_BYTES = int(os.environ.get("APNG_MAX_UPLOAD_BYTES", str(32 * 1024 * 1024)))
 MAX_SESSIONS = 16
 
+# 跳查用合成 PNG 的有界缓存：条目数与总字节双上限，淘汰采用 LRU。
+# 同样尺寸的样片无论多少帧，为反复跳看额外留存的合成画面内存都有固定上限，
+# 不随帧数线性增长；未命中时由 compose_state 按需重放（临时画布用完即释放）。
+IMAGE_CACHE_MAX_ENTRIES = int(os.environ.get("APNG_IMAGE_CACHE_ENTRIES", "8"))
+IMAGE_CACHE_MAX_BYTES = int(os.environ.get("APNG_IMAGE_CACHE_BYTES", str(48 * 1024 * 1024)))
+
 SAMPLE_META: dict[str, dict] = {
     "normal.apng": {
         "title": "正常样片 normal.apng",
         "kind": "normal",
-        "description": "5 帧 8 位 RGBA 非交错 SOURCE；覆盖 NONE / BACKGROUND / PREVIOUS 三种 dispose。",
+        "description": "5 帧 8 位 RGBA 非交错 SOURCE；覆盖 NONE / BACKGROUND / PREVIOUS 三种 dispose。完好对照。",
+    },
+    "bad_fctl_crc.apng": {
+        "title": "fcTL CRC 不符·整幅未知 bad_fctl_crc.apng",
+        "kind": "control",
+        "description": "帧 #1 的 fcTL 块长度正常（26 字节）但 CRC 不符：播放态与还原后都把整幅画布标未知；帧 #2 全幅 SOURCE 好帧且 dispose=PREVIOUS，播放补齐、还原后整幅未知复现。",
+    },
+    "bad_dispose.apng": {
+        "title": "非法处置码·三处置交集 bad_dispose.apng",
+        "kind": "control",
+        "description": "帧 #1 的 fcTL CRC、帧区域与像素流均正常，仅 dispose=9 非法：播放图与原始帧可看；还原后帧区域内仅在保留/清空/还原下 RGBA 一致的透明像素照常，其余标未知。其后 #2 演示 BACKGROUND 清空、#3 演示 PREVIOUS 还原。",
     },
     "damaged_restore.apng": {
         "title": "坏帧·全幅补齐·还原缺损 damaged_restore.apng",
@@ -50,10 +67,54 @@ SAMPLE_META: dict[str, dict] = {
     },
 }
 
+
+class BoundedImageCache(OrderedDict):
+    """按 ``(帧号, 视图)`` 缓存渲染好的 PNG 字节。
+
+    继承 :class:`OrderedDict` 以保持字典访问兼容，另加条目数/总字节双上限与
+    LRU 淘汰；所有读写经同一把锁，可在线程池路由中安全使用。
+    """
+
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        super().__init__()
+        self.max_entries = max(1, max_entries)
+        self.max_bytes = max(1, max_bytes)
+        self.used_bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[int, str], default=None):  # type: ignore[override]
+        with self._lock:
+            value = super().get(key, None)
+            if value is not None:
+                self.move_to_end(key)
+            return value if value is not None else default
+
+    def put(self, key: tuple[int, str], value: bytes) -> None:
+        with self._lock:
+            old = super().get(key)
+            if old is not None:
+                self.used_bytes -= len(old)
+            self[key] = value
+            self.move_to_end(key)
+            self.used_bytes += len(value)
+            # 先按条目数、再按总字节淘汰最久未用；单张超大图也不会让上限失效。
+            while len(self) > 0 and (
+                len(self) > self.max_entries or self.used_bytes > self.max_bytes
+            ):
+                evicted_key, evicted = self.popitem(last=False)
+                self.used_bytes -= len(evicted)
+                if evicted_key == key and len(self) == 0:
+                    break
+
+    def byte_size(self) -> int:
+        with self._lock:
+            return self.used_bytes
+
+
 app = FastAPI(
     title="APNG 验片台",
-    version="1.0.0",
-    description="核查受损 APNG 样片：按原帧号跳看整幅合成 PNG 与缺损原因，未知区域随 APNG dispose 规则更新。",
+    version="1.1.0",
+    description="核查受损 APNG 样片：按原帧号跳看整幅合成 PNG 与缺损原因；严格处理 fcTL CRC 与非法处置码。",
 )
 
 
@@ -64,7 +125,9 @@ class Session:
     analysis: Analysis
     report: dict
     created_at: float = field(default_factory=time.time)
-    image_cache: dict[tuple[int, str], bytes] = field(default_factory=dict)
+    image_cache: BoundedImageCache = field(
+        default_factory=lambda: BoundedImageCache(IMAGE_CACHE_MAX_ENTRIES, IMAGE_CACHE_MAX_BYTES)
+    )
 
 
 SESSIONS: dict[str, Session] = {}
@@ -231,7 +294,7 @@ def frame_image(aid: str, index: int, mode: str = "display") -> Response:
     png = session.image_cache.get(cache_key)
     if png is None:
         png = render_view_png(session.analysis, index, mode)
-        session.image_cache[cache_key] = png
+        session.image_cache.put(cache_key, png)
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 

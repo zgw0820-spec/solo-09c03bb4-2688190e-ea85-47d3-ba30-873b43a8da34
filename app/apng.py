@@ -39,9 +39,16 @@ MAX_CHUNKS = 20000
 DISPOSE_NONE = 0
 DISPOSE_BACKGROUND = 1
 DISPOSE_PREVIOUS = 2
+LEGAL_DISPOSES = (DISPOSE_NONE, DISPOSE_BACKGROUND, DISPOSE_PREVIOUS)
 
 BLEND_SOURCE = 0
 BLEND_OVER = 1
+
+# fcTL 控制块问题代码（与像素流水线阶段区分，前端据此指出“控制块”问题）。
+CONTROL_FCTL_CRC = "fctl_crc"          # fcTL 长度正常但 CRC 不符：整块不可信
+CONTROL_ILLEGAL_DISPOSE = "illegal_dispose"  # 处置码不在 0/1/2：像素仍可用
+CONTROL_BAD_REGION = "bad_region"
+CONTROL_OUT_OF_CANVAS = "out_of_canvas"
 
 DISPOSE_LABELS = {
     DISPOSE_NONE: "保留 NONE",
@@ -123,10 +130,16 @@ class FrameControl:
     dispose: int
     blend: int
     crc_ok: bool = True
+    crc_stored: int = 0
+    crc_calc: int = 0
 
     @property
     def rect(self) -> Rect:
         return Rect(self.x, self.y, self.width, self.height)
+
+    @property
+    def dispose_valid(self) -> bool:
+        return self.dispose in LEGAL_DISPOSES
 
     @property
     def delay_ms(self) -> Optional[int]:
@@ -138,6 +151,10 @@ class FrameControl:
         return round(self.delay_num * 1000 / self.delay_den)
 
     def control_dict(self) -> dict:
+        if self.dispose in DISPOSE_LABELS:
+            dispose_label = DISPOSE_LABELS[self.dispose]
+        else:
+            dispose_label = f"非法处置码 {self.dispose}（合法值仅 0/1/2）"
         return {
             "sequence": self.sequence,
             "x": self.x,
@@ -148,10 +165,13 @@ class FrameControl:
             "delay_den": self.delay_den,
             "delay_ms": self.delay_ms,
             "dispose": self.dispose,
-            "dispose_label": DISPOSE_LABELS.get(self.dispose, f"未知({self.dispose})"),
+            "dispose_valid": self.dispose_valid,
+            "dispose_label": dispose_label,
             "blend": self.blend,
             "blend_label": BLEND_LABELS.get(self.blend, f"未知({self.blend})"),
             "crc_ok": self.crc_ok,
+            "crc_stored": self.crc_stored,
+            "crc_calc": self.crc_calc,
         }
 
 
@@ -165,6 +185,7 @@ class Frame:
     status: str = "ok"  # ok | damaged
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
+    control_issue: Optional[dict] = None  # fcTL 控制块问题（CRC/非法处置码/区域）
     canvas_width: int = 0
     canvas_height: int = 0
 
@@ -178,6 +199,9 @@ class Frame:
         self.status = "damaged"
         self.error_stage = stage
         self.error_message = message
+
+    def mark_control_issue(self, code: str, message: str, **extra) -> None:
+        self.control_issue = {"code": code, "stage": code, "message": message, **extra}
 
 
 @dataclass
@@ -379,6 +403,8 @@ def _parse_fctl(data: bytes, info: ChunkInfo) -> FrameControl:
         dispose=dispose,
         blend=blend,
         crc_ok=info.crc_ok,
+        crc_stored=info.crc_stored,
+        crc_calc=info.crc_calc,
     )
 
 
@@ -461,10 +487,21 @@ def _decode_frame_pixels(frame: Frame) -> None:
         return
 
     if not ctrl.crc_ok:
-        frame.mark_damaged(
-            "crc",
-            f"fcTL 帧控制块（序列号 {ctrl.sequence}）CRC 校验失败，帧几何信息不可信，"
-            "该帧覆盖区域整体标记为未知。",
+        # 块长度为 26（_parse_fctl 已校验）但 CRC 不符：fcTL 里的
+        # 几何 / dispose / blend 全部不可信。不能只信解析出的矩形，
+        # 合成器会把整幅画布标为未知（播放态与还原态皆是）。
+        msg = (
+            f"fcTL 帧控制块（序列号 {ctrl.sequence}）长度正常（26 字节）但 CRC 不符："
+            f"块内存储 CRC=0x{ctrl.crc_stored:08X}，按类型+数据实算 CRC=0x{ctrl.crc_calc:08X}。"
+            "控制块中的帧区域与处置码均不可信，本帧播放态与还原后画布都把整幅画布标记为未知。"
+        )
+        frame.mark_damaged("crc", msg)
+        frame.mark_control_issue(
+            CONTROL_FCTL_CRC,
+            msg,
+            crc_stored=ctrl.crc_stored,
+            crc_calc=ctrl.crc_calc,
+            chunk_length=26,
         )
         return
 
@@ -472,14 +509,17 @@ def _decode_frame_pixels(frame: Frame) -> None:
     an_w = frame.canvas_width or (ctrl.x + ctrl.width)
     an_h = frame.canvas_height or (ctrl.y + ctrl.height)
     if ctrl.x < 0 or ctrl.y < 0 or ctrl.width <= 0 or ctrl.height <= 0:
-        frame.mark_damaged("bad_region", f"fcTL 帧区域非法：x={ctrl.x}, y={ctrl.y}, w={ctrl.width}, h={ctrl.height}。")
+        msg = f"fcTL 帧区域非法：x={ctrl.x}, y={ctrl.y}, w={ctrl.width}, h={ctrl.height}。"
+        frame.mark_damaged(CONTROL_BAD_REGION, msg)
+        frame.mark_control_issue(CONTROL_BAD_REGION, msg)
         return
     if ctrl.x + ctrl.width > an_w or ctrl.y + ctrl.height > an_h:
-        frame.mark_damaged(
-            "out_of_canvas",
+        msg = (
             f"帧区域超出画布：区域 (x={ctrl.x}, y={ctrl.y}, w={ctrl.width}, h={ctrl.height})，"
-            f"画布 {an_w}×{an_h}。",
+            f"画布 {an_w}×{an_h}。"
         )
+        frame.mark_damaged(CONTROL_OUT_OF_CANVAS, msg)
+        frame.mark_control_issue(CONTROL_OUT_OF_CANVAS, msg)
         return
 
     crc_bad = [c for c in frame.data_chunks if not c.crc_ok]
@@ -524,6 +564,23 @@ def _decode_frame_pixels(frame: Frame) -> None:
 
     frame.pixels = pixels
     frame.status = "ok"
+
+    # CRC、帧区域、像素流全部正常，唯独处置码非法：像素与播放态完全可信，
+    # 不把帧标为缺损；只登记控制块问题，还原后视图改用三处置交集规则。
+    if not ctrl.dispose_valid:
+        msg = (
+            f"fcTL 处置码（dispose_op）={ctrl.dispose} 非法，APNG 只允许 0=NONE、"
+            "1=BACKGROUND、2=PREVIOUS。该帧 CRC、帧区域与像素流均正常，"
+            "播放态整幅合成与本帧原始像素仍可查看；“还原后画布”无法确定唯一处置，"
+            "帧区域内仅在保留/清空/还原三种假设下 RGBA 完全一致的像素照常显示，"
+            "其余标记为未知。"
+        )
+        frame.mark_control_issue(
+            CONTROL_ILLEGAL_DISPOSE,
+            msg,
+            value=ctrl.dispose,
+            legal=list(LEGAL_DISPOSES),
+        )
 
 
 def analyze(data: bytes, filename: str = "upload.apng") -> Analysis:
@@ -778,65 +835,158 @@ def _render_frame(frame: Frame, canvas: bytearray, mask: bytearray, W: int, H: i
                 # 目标未知时不伪造颜色，蒙版保持未知。
 
 
+ViewState = tuple[bytes, bytearray]
+
+
+def _full_canvas_mask(W: int, H: int) -> bytearray:
+    return bytearray(b"\x01" * (W * H))
+
+
+def _illegal_dispose_post(
+    frame: Frame,
+    after_canvas: bytearray,
+    after_mask: bytearray,
+    pre_canvas: bytes,
+    pre_mask: bytearray,
+    W: int,
+    H: int,
+) -> ViewState:
+    """处置码非法时的“还原后画布”确定性交集。
+
+    对帧区域内每个像素，分别取三种合法处置下的结果 RGBA：
+      * NONE 保留   -> 本帧渲染后的画布像素（SOURCE 下即帧像素）；
+      * BACKGROUND 清空 -> ``(0,0,0,0)``；
+      * PREVIOUS 还原 -> 本帧渲染前的画布快照像素。
+    三种结果的 RGBA 完全一致、且保留/还原两端的未知蒙版都为已知时，才视为
+    “可确定”，照常显示并把未知位清零；其余像素一律标未知（画布颜色保留保留态，
+    预览时被斜纹覆盖）。区域外不做任何改动，沿用渲染前/原画布与原未知状态。
+    """
+    ctrl = frame.control
+    assert ctrl is not None
+    rect = ctrl.rect
+    x0 = max(0, rect.x)
+    y0 = max(0, rect.y)
+    x1 = min(W, rect.x + rect.width)
+    y1 = min(H, rect.y + rect.height)
+
+    post_canvas = bytearray(after_canvas)
+    post_mask = bytearray(after_mask)
+    clear_px = b"\x00\x00\x00\x00"
+
+    for y in range(y0, y1):
+        row_base = y * W
+        for x in range(x0, x1):
+            idx = row_base + x
+            off = idx * 4
+            keep_px = bytes(after_canvas[off : off + 4])
+            restore_px = pre_canvas[off : off + 4]
+            if (
+                after_mask[idx] == 0
+                and pre_mask[idx] == 0
+                and keep_px == clear_px
+                and restore_px == clear_px
+            ):
+                # 三种处置都只能得到已知的透明黑：这是可确定的同一 RGBA。
+                post_canvas[off : off + 4] = clear_px
+                post_mask[idx] = 0
+            else:
+                post_mask[idx] = 1
+    return bytes(post_canvas), post_mask
+
+
+class _Replay:
+    """按原帧顺序前向推演画布 RGBA 与未知蒙版。
+
+    一次遍历即可为每帧同时得到播放态 / 还原态快照，报告与图像端点共用
+    同一套步进逻辑，保证“两种视图与逐帧报告吻合”。任意目标帧的按需
+    重放也走同一个 :meth:`step`。
+    """
+
+    def __init__(self, analysis: Analysis) -> None:
+        self.W = analysis.width
+        self.H = analysis.height
+        self.canvas = bytearray(self.W * self.H * 4)
+        self.mask = bytearray(self.W * self.H)
+
+    def step(self, frame: Frame) -> tuple[ViewState, ViewState]:
+        """推进一帧，返回 ``(display 快照, post 快照)``。
+
+        快照中的 canvas 为 ``bytes``、mask 为独立 ``bytearray``，
+        调用方持有后不受后续步进影响。
+        """
+        W, H = self.W, self.H
+        ctrl = frame.control
+        dispose = ctrl.dispose if ctrl is not None else DISPOSE_NONE
+
+        # 1) fcTL CRC 不符：控制块不可信，几何/处置一律不采用。
+        #    播放态与还原态都把整幅画布标未知，且不写入任何像素。
+        if frame.control_issue is not None and frame.control_issue.get("code") == CONTROL_FCTL_CRC:
+            self.mask = _full_canvas_mask(W, H)
+            disp: ViewState = (bytes(self.canvas), bytearray(self.mask))
+            return disp, (bytes(self.canvas), bytearray(self.mask))
+
+        # PREVIOUS 需要渲染前快照；非法处置需要渲染前快照做三处置交集。
+        need_previous_snapshot = dispose == DISPOSE_PREVIOUS or dispose not in LEGAL_DISPOSES
+        pre_canvas: Optional[bytes] = bytes(self.canvas) if need_previous_snapshot else None
+        pre_mask: Optional[bytearray] = bytearray(self.mask) if need_previous_snapshot else None
+
+        # 2) 渲染本帧（像素损坏时只把 fcTL 矩形置未知）。
+        _render_frame(frame, self.canvas, self.mask, W, H)
+        disp = (bytes(self.canvas), bytearray(self.mask))
+
+        # 3) 应用本帧 dispose，得到还原后视图。
+        if dispose == DISPOSE_BACKGROUND and ctrl is not None:
+            _clear_canvas_rect(self.canvas, self.mask, W, ctrl.rect)
+            post: ViewState = (bytes(self.canvas), bytearray(self.mask))
+        elif dispose == DISPOSE_PREVIOUS and pre_canvas is not None and pre_mask is not None:
+            self.canvas = bytearray(pre_canvas)
+            self.mask = pre_mask
+            post = (bytes(self.canvas), bytearray(self.mask))
+        elif dispose not in LEGAL_DISPOSES:
+            # 非法处置：post 是逐像素三假设交集的不确定性视图；
+            # 时间线本身按确定的播放态（等价 NONE 保留）继续，
+            # 这样后续好帧的覆盖/清空/PREVIOUS 还原都有唯一起点。
+            assert pre_canvas is not None and pre_mask is not None
+            post = _illegal_dispose_post(
+                frame, self.canvas, self.mask, pre_canvas, pre_mask, W, H
+            )
+        else:
+            # DISPOSE_NONE：还原后即播放态。
+            post = disp
+        return disp, post
+
+
 def compose_state(
     analysis: Analysis, target_index: int, mode: str = "display"
 ) -> tuple[bytes, bytearray]:
     """重放到目标帧，返回该帧 ``display``（播放态）或 ``post``（应用 dispose 后）
     的画布 RGBA 字节与未知蒙版。"""
-    W, H = analysis.width, analysis.height
-    canvas = bytearray(W * H * 4)
-    mask = bytearray(W * H)
-
-    disp_canvas = bytes(canvas)
-    disp_mask = bytearray(mask)
-    post_canvas = bytes(canvas)
-    post_mask = bytearray(mask)
-
+    replay = _Replay(analysis)
     for k, frame in enumerate(analysis.frames):
-        ctrl = frame.control
-        dispose = ctrl.dispose if ctrl is not None else DISPOSE_NONE
-
-        snapshot_canvas: Optional[bytes] = None
-        snapshot_mask: Optional[bytearray] = None
-        if dispose == DISPOSE_PREVIOUS:
-            snapshot_canvas = bytes(canvas)
-            snapshot_mask = bytearray(mask)
-
-        _render_frame(frame, canvas, mask, W, H)
-
+        disp, post = replay.step(frame)
         if k == target_index:
-            disp_canvas = bytes(canvas)
-            disp_mask = bytearray(mask)
-
-        if dispose == DISPOSE_BACKGROUND and ctrl is not None:
-            _clear_canvas_rect(canvas, mask, W, ctrl.rect)
-        elif dispose == DISPOSE_PREVIOUS and snapshot_canvas is not None and snapshot_mask is not None:
-            canvas = bytearray(snapshot_canvas)
-            mask = snapshot_mask
-
-        if k == target_index:
-            post_canvas = bytes(canvas)
-            post_mask = bytearray(mask)
-            break
-
-    if mode == "post":
-        return post_canvas, post_mask
-    return disp_canvas, disp_mask
+            return post if mode == "post" else disp
+    raise IndexError(f"帧号 {target_index} 越界：共 {analysis.frame_count} 帧")
 
 
 def simulate_frame_rects(analysis: Analysis) -> list[dict]:
-    """对全部帧做一次蒙版推演，产出每帧播放态/还原后的未知矩形。"""
+    """对全部帧做一次前向推演，产出每帧播放态/还原后的未知矩形与像素计数。"""
+    W, H = analysis.width, analysis.height
+    replay = _Replay(analysis)
     result: list[dict] = []
-    for i in range(analysis.frame_count):
-        _, disp_mask = compose_state(analysis, i, "display")
-        _, post_mask = compose_state(analysis, i, "post")
-        disp_rects = mask_rects(disp_mask, analysis.width, analysis.height)
-        post_rects = mask_rects(post_mask, analysis.width, analysis.height)
+    for i, frame in enumerate(analysis.frames):
+        disp, post = replay.step(frame)
+        disp_mask = disp[1]
+        post_mask = post[1]
+        disp_rects = mask_rects(disp_mask, W, H)
+        post_rects = mask_rects(post_mask, W, H)
         result.append(
             {
                 "index": i,
                 "unknown_display": [r.as_dict() for r in disp_rects],
                 "unknown_post": [r.as_dict() for r in post_rects],
+                "unknown_pixels_display": sum(disp_mask),
+                "unknown_pixels_post": sum(post_mask),
             }
         )
     return result
@@ -899,13 +1049,32 @@ def build_report(analysis: Analysis) -> dict:
     frames_out: list[dict] = []
     ok_count = 0
     damaged_count = 0
+    control_issue_count = 0
+    fctl_crc_count = 0
+    illegal_dispose_count = 0
     for frame in analysis.frames:
         i = frame.index
-        rect_info = rects_by_index.get(i, {"unknown_display": [], "unknown_post": []})
+        rect_info = rects_by_index.get(
+            i,
+            {
+                "unknown_display": [],
+                "unknown_post": [],
+                "unknown_pixels_display": 0,
+                "unknown_pixels_post": 0,
+            },
+        )
         if frame.status == "ok":
             ok_count += 1
         else:
             damaged_count += 1
+
+        if frame.control_issue is not None:
+            control_issue_count += 1
+            code = frame.control_issue.get("code")
+            if code == CONTROL_FCTL_CRC:
+                fctl_crc_count += 1
+            elif code == CONTROL_ILLEGAL_DISPOSE:
+                illegal_dispose_count += 1
 
         chunk_summary = [
             {
@@ -927,10 +1096,13 @@ def build_report(analysis: Analysis) -> dict:
                 if frame.status == "damaged"
                 else None
             ),
+            "control_issue": frame.control_issue,
             "data_chunks": chunk_summary,
             "compressed_bytes": sum(len(p) for p in frame.compressed_parts),
             "unknown_display": rect_info["unknown_display"],
             "unknown_post": rect_info["unknown_post"],
+            "unknown_pixels_display": rect_info.get("unknown_pixels_display", 0),
+            "unknown_pixels_post": rect_info.get("unknown_pixels_post", 0),
             "has_unknown_display": bool(rect_info["unknown_display"]),
             "has_unknown_post": bool(rect_info["unknown_post"]),
         }
@@ -955,6 +1127,9 @@ def build_report(analysis: Analysis) -> dict:
             "total_frames": analysis.frame_count,
             "ok_frames": ok_count,
             "damaged_frames": damaged_count,
+            "control_issue_frames": control_issue_count,
+            "fctl_crc_frames": fctl_crc_count,
+            "illegal_dispose_frames": illegal_dispose_count,
             "frames_with_unknown_display": sum(
                 1 for f in frames_out if f["has_unknown_display"]
             ),

@@ -11,6 +11,11 @@
                            #2 全幅 SOURCE 好帧 -> 播放态整幅恢复
                               但其 dispose=PREVIOUS，应用还原后画布回到
                               #1 之后的状态 -> 局部坏区仍为未知
+  bad_fctl_crc.apng      fcTL 长度正常但 CRC 不符：#1 两视图均整幅未知；
+                         #2 全幅 SOURCE+PREVIOUS，播放补齐、还原后整幅未知复现。
+  bad_dispose.apng       仅 dispose=9 非法（其余全正常）：播放图/原始帧可看；
+                         还原后帧区域内仅三处置 RGBA 一致像素照常，其余未知；
+                         后续 #2 BACKGROUND 清空、#3 PREVIOUS 还原。
   truncated.apng         文件级数据块截断：fdAT 声明 4096 字节但只写 16 字节。
   bad_signature.apng     签名错误负例。
 
@@ -321,9 +326,171 @@ def build_damaged_restore() -> bytes:
     return bytes(out)
 
 
+def corrupt_chunk_crc(chunk_bytes: bytes) -> bytes:
+    """翻转分块末尾 CRC 的一个字节：长度/类型/数据保持不变，仅 CRC 校验失败。"""
+    return chunk_bytes[:-1] + bytes([chunk_bytes[-1] ^ 0xFF])
+
+
+# ---------------------------------------------------------------------------
+# 坏样片类别一：fcTL 长度正常（26B）但 CRC 不符 -> 播放态/还原态整幅未知
+# ---------------------------------------------------------------------------
+
+FCC_W, FCC_H = 320, 200
+FCC_BAD_RECT = (70, 46, 170, 108)   # 坏 fcTL 载荷里解析出的区域（CRC 坏，不可信）
+FCC_F2_COLOR = (13, 128, 128, 255)  # 帧 #2 全幅补齐色
+
+
+def build_bad_fctl_crc() -> bytes:
+    out = bytearray(SIG)
+    out += ihdr(FCC_W, FCC_H)
+    out += actl(3, 0)
+
+    seq = 0
+    # 帧 #0：完好全幅底图。
+    f0 = vertical_gradient(FCC_W, FCC_H, (173, 216, 255, 255), (214, 238, 255, 255))
+    d = ImageDraw.Draw(f0)
+    d.ellipse([270, 16, 306, 52], fill=(250, 204, 21, 255))
+    d.rectangle([0, 152, FCC_W, FCC_H], fill=(76, 175, 80, 255))
+    text_left_fit(d, (14, 10), "FCTL-CRC SAMPLE  #0 BASE", FCC_W - 120, 17,
+                  fill=(20, 40, 80, 255))
+    out += fctl(seq, FCC_W, FCC_H, 0, 0, delay_num=100, delay_den=100,
+                dispose=apng.DISPOSE_NONE)
+    seq += 1
+    out += idat(f0)
+
+    # 帧 #1：局部帧，像素流与 fdAT CRC 全部正常；仅 fcTL 的存储 CRC 被破坏。
+    bx, by, bw, bh = FCC_BAD_RECT
+    f1 = Image.new("RGBA", (bw, bh), (245, 158, 11, 255))
+    d = ImageDraw.Draw(f1)
+    d.rectangle([0, 0, bw - 1, bh - 1], outline=(120, 53, 15, 255), width=4)
+    d.polygon([(bw // 2, 16), (bw - 26, 84), (26, 84)], fill=(255, 243, 224, 255))
+    text_center_fit(d, (0, 30, bw, 92), "F1 fcTL CRC BAD", 19, (120, 53, 15, 255))
+    ctl = fctl(seq, bw, bh, bx, by, delay_num=50, delay_den=100,
+               dispose=apng.DISPOSE_NONE, blend=apng.BLEND_SOURCE)
+    out += corrupt_chunk_crc(ctl)  # 长度字段仍为 26，CRC 不符
+    seq += 1
+    out += fdat(seq, f1)
+    seq += 1
+
+    # 帧 #2：全幅 SOURCE 好帧，dispose=PREVIOUS。
+    # 播放态整幅补齐；还原后回到帧 #1 步进后的状态（整幅未知蒙版）-> 整幅斜纹。
+    f2 = Image.new("RGBA", (FCC_W, FCC_H), FCC_F2_COLOR)
+    d = ImageDraw.Draw(f2)
+    d.ellipse([236, 56, 300, 120], fill=(16, 185, 129, 255))
+    d.line([252, 88, 266, 102, 288, 74], fill=(255, 255, 255, 255), width=8, joint="curve")
+    text_center_fit(d, (0, 126, FCC_W, 176), "F2 FULL GOOD  PREVIOUS", 21,
+                     (224, 242, 242, 255))
+    text_left_fit(d, (14, 10), "fcTL #1 CRC mismatch -> WHOLE CANVAS UNKNOWN",
+                  FCC_W - 28, 15, fill=(190, 240, 235, 255))
+    out += fctl(seq, FCC_W, FCC_H, 0, 0, delay_num=80, delay_den=100,
+                dispose=apng.DISPOSE_PREVIOUS, blend=apng.BLEND_SOURCE)
+    seq += 1
+    out += fdat(seq, f2)
+    seq += 1
+
+    out += chunk(b"IEND", b"")
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# 坏样片类别二：CRC/区域/像素流全正常，仅处置码非法（dispose=9）
+# 播放图与原始帧可看；还原后按三合法处置交集决定像素/未知
+# ---------------------------------------------------------------------------
+
+BD_W, BD_H = 360, 240
+BD_HOLE = (40, 64, 150, 110)        # #0 底图预留的全透明窗，与帧 #1 区域重合
+BD_AGREE = (24, 30, 44, 28)         # 帧 #1 内的全透明子矩形（相对帧区域）
+BD_MAGENTA = (219, 39, 119, 255)
+BD_SLOT_B = (210, 64, 110, 70)      # 帧 #2：BACKGROUND 绿槽
+BD_SLOT_C = (210, 140, 110, 70)     # 帧 #3：PREVIOUS 紫槽
+BD_GREEN = (34, 197, 94, 255)
+BD_PURPLE = (168, 85, 247, 255)
+BD_BASE = (24, 44, 86, 255)
+BD_BAD_DISPOSE = 9
+
+
+def build_bad_dispose() -> bytes:
+    out = bytearray(SIG)
+    out += ihdr(BD_W, BD_H)
+    out += actl(4, 0)
+
+    seq = 0
+    # 帧 #0：不透明深蓝全幅底图，在 BD_HOLE 处留一块 (0,0,0,0) 透明窗。
+    f0 = Image.new("RGBA", (BD_W, BD_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(f0)
+    d.rectangle([0, 0, BD_W - 1, BD_H - 1], fill=BD_BASE)
+    hx, hy, hw, hh = BD_HOLE
+    d.rectangle([hx, hy, hx + hw - 1, hy + hh - 1], fill=(0, 0, 0, 0))
+    d.rectangle([hx, hy, hx + hw - 1, hy + hh - 1], outline=(120, 150, 210, 255), width=2)
+    text_left_fit(d, (16, 12), "BAD DISPOSE SAMPLE  #0 BASE", 250, 18,
+                  fill=(235, 245, 255, 255))
+    d.text((hx + 8, hy + 6), "TRANSPARENT WINDOW", font=font(13), fill=(170, 195, 235, 255))
+    for (x, y, w, h), label, color in (
+        (BD_SLOT_B, "F2 CLEAR", (120, 200, 160, 255)),
+        (BD_SLOT_C, "F3 PREV", (190, 160, 240, 255)),
+    ):
+        d.rectangle([x, y, x + w - 1, y + h - 1], outline=color, width=2)
+        d.text((x + 6, y + 4), label, font=font(13), fill=color)
+    d.rectangle([16, 214, 344, 232], fill=(16, 28, 58, 255),
+                 outline=(90, 120, 180, 255), width=1)
+    text_center_fit(
+        d, (16, 214, 344, 232),
+        "dispose=9 ILLEGAL  ->  POST VIEW = 3-WAY RGBA INTERSECTION", 13,
+        (190, 215, 255, 255),
+    )
+    out += fctl(seq, BD_W, BD_H, 0, 0, delay_num=100, delay_den=100,
+                dispose=apng.DISPOSE_NONE)
+    seq += 1
+    out += idat(f0)
+
+    # 帧 #1：区域与透明窗重合；整帧洋红不透明，仅 BD_AGREE 子矩形透明。
+    # fcTL 的 dispose 写成非法值 9，但 CRC 按实际数据正常计算（CRC 合法）。
+    rx, ry, rw, rh = BD_HOLE
+    f1 = Image.new("RGBA", (rw, rh), BD_MAGENTA)
+    d = ImageDraw.Draw(f1)
+    ax, ay, aw, ah = BD_AGREE
+    d.rectangle([ax, ay, ax + aw - 1, ay + ah - 1], fill=(0, 0, 0, 0))
+    d.rectangle([0, 0, rw - 1, rh - 1], outline=(120, 10, 70, 255), width=3)
+    d.rectangle([ax, ay, ax + aw - 1, ay + ah - 1], outline=(255, 235, 245, 255), width=2)
+    text_center_fit(d, (0, 4, rw, 26), "F1 DISPOSE=9", 18, (255, 235, 245, 255))
+    text_center_fit(d, (0, 62, rw, rh - 6), "CRC+REGION+PIXEL OK", 14,
+                    (255, 225, 240, 255))
+    out += fctl(seq, rw, rh, rx, ry, delay_num=60, delay_den=100,
+                dispose=BD_BAD_DISPOSE, blend=apng.BLEND_SOURCE)
+    seq += 1
+    out += fdat(seq, f1)
+    seq += 1
+
+    # 帧 #2：B 槽绿色好帧，dispose=BACKGROUND（播放绿，还原清空为透明）。
+    bx, by, bw, bh = BD_SLOT_B
+    f2 = Image.new("RGBA", (bw, bh), BD_GREEN)
+    d = ImageDraw.Draw(f2)
+    d.rectangle([0, 0, bw - 1, bh - 1], outline=(6, 78, 59, 255), width=3)
+    text_center_fit(d, (0, 0, bw, bh), "F2 CLEAR", 20, (5, 46, 22, 255))
+    out += fctl(seq, bw, bh, bx, by, dispose=apng.DISPOSE_BACKGROUND,
+                blend=apng.BLEND_SOURCE)
+    seq += 1
+    out += fdat(seq, f2)
+    seq += 1
+
+    # 帧 #3：C 槽紫色好帧，dispose=PREVIOUS（还原到本帧播放前画布）。
+    cx, cy, cw, ch = BD_SLOT_C
+    f3 = Image.new("RGBA", (cw, ch), BD_PURPLE)
+    d = ImageDraw.Draw(f3)
+    d.rectangle([0, 0, cw - 1, ch - 1], outline=(76, 29, 149, 255), width=3)
+    text_center_fit(d, (0, 0, cw, ch), "F3 PREV", 20, (250, 240, 255, 255))
+    out += fctl(seq, cw, ch, cx, cy, dispose=apng.DISPOSE_PREVIOUS,
+                blend=apng.BLEND_SOURCE)
+    seq += 1
+    out += fdat(seq, f3)
+    seq += 1
+
+    out += chunk(b"IEND", b"")
+    return bytes(out)
+
+
 def build_truncated() -> bytes:
     """文件级截断：完整签名/IHDR/acTL/首帧，随后一个 fdAT 声明 4096 但只有 16 字节。"""
-    normal = build_normal()
     # 直接构造确定性的截断文件，避免依赖 normal 的具体切分点。
     out = bytearray(SIG)
     out += ihdr(NORMAL_W, NORMAL_H)
@@ -348,12 +515,16 @@ def main() -> int:
     HERE.mkdir(parents=True, exist_ok=True)
     normal = build_normal()
     damaged = build_damaged_restore()
+    bad_fctl_crc = build_bad_fctl_crc()
+    bad_dispose = build_bad_dispose()
     truncated = build_truncated()
     bad_sig = build_bad_signature(normal)
 
     files = {
         "normal.apng": normal,
         "damaged_restore.apng": damaged,
+        "bad_fctl_crc.apng": bad_fctl_crc,
+        "bad_dispose.apng": bad_dispose,
         "truncated.apng": truncated,
         "bad_signature.apng": bad_sig,
     }
@@ -364,21 +535,31 @@ def main() -> int:
 
     # 自检：用引擎跑一遍，确认预期行为。
     print("\n-- engine self-check --")
-    for name in ("normal.apng", "damaged_restore.apng"):
+    for name in (
+        "normal.apng",
+        "damaged_restore.apng",
+        "bad_fctl_crc.apng",
+        "bad_dispose.apng",
+    ):
         an = apng.analyze((HERE / name).read_bytes(), filename=name)
         rep = apng.build_report(an)
         print(
             f"{name}: frames={rep['summary']['total_frames']} "
             f"ok={rep['summary']['ok_frames']} damaged={rep['summary']['damaged_frames']} "
+            f"ctrl_issues={rep['summary']['control_issue_frames']} "
             f"unknown_disp={rep['summary']['frames_with_unknown_display']} "
             f"unknown_post={rep['summary']['frames_with_unknown_post']}"
         )
         for fr in rep["frames"]:
             if fr["status"] != "ok":
-                print(f"  frame #{fr['index']} damaged: {fr['error']['stage']}: {fr['error']['message']}")
+                print(f"  frame #{fr['index']} damaged: {fr['error']['stage']}: {fr['error']['message'][:120]}")
+            if fr["control_issue"] and fr["status"] == "ok":
+                print(f"  frame #{fr['index']} control issue: {fr['control_issue']['code']}")
             print(
                 f"  frame #{fr['index']}: disp_rects={fr['unknown_display']} "
-                f"post_rects={fr['unknown_post']} dispose={fr['control']['dispose']}"
+                f"post_rects={fr['unknown_post']} "
+                f"disp_px={fr['unknown_pixels_display']} post_px={fr['unknown_pixels_post']} "
+                f"dispose={fr['control']['dispose']} crc_ok={fr['control']['crc_ok']}"
             )
     for name in ("truncated.apng", "bad_signature.apng"):
         try:

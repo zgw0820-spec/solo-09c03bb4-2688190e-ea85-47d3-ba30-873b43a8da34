@@ -53,7 +53,14 @@ def test_samples_list() -> None:
     r = client.get("/api/samples")
     assert r.status_code == 200
     ids = {s["id"] for s in r.json()["samples"]}
-    assert {"normal.apng", "truncated.apng", "damaged_restore.apng", "bad_signature.apng"} <= ids
+    assert {
+        "normal.apng",
+        "truncated.apng",
+        "damaged_restore.apng",
+        "bad_signature.apng",
+        "bad_fctl_crc.apng",
+        "bad_dispose.apng",
+    } <= ids
 
 
 def test_sample_download_and_path_guard() -> None:

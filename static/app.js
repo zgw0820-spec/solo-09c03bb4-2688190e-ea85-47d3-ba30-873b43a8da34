@@ -105,8 +105,8 @@ async function loadSamples() {
       btn.type = "button";
       btn.className = "sample-chip";
       btn.title = s.description || s.file;
-      const tagClass = s.kind === "fatal" ? "fatal" : s.kind === "damaged" ? "damaged" : s.kind === "normal" ? "normal" : "sample";
-      const tagText = s.kind === "fatal" ? "负例" : s.kind === "damaged" ? "坏帧场景" : s.kind === "normal" ? "正常" : "样片";
+      const tagClass = s.kind === "fatal" ? "fatal" : s.kind === "damaged" ? "damaged" : s.kind === "control" ? "control" : s.kind === "normal" ? "normal" : "sample";
+      const tagText = s.kind === "fatal" ? "负例" : s.kind === "damaged" ? "坏帧场景" : s.kind === "control" ? "控制块" : s.kind === "normal" ? "正常" : "样片";
       btn.innerHTML = `<span class="tag ${tagClass}">${tagText}</span>${escapeHtml(s.title)}`;
       btn.addEventListener("click", () => loadSample(s.id, btn));
       els.sampleButtons.appendChild(btn);
@@ -191,7 +191,25 @@ function disposeShort(d) {
   if (!d) return "—";
   if (d.dispose === 1) return "CLEAR";
   if (d.dispose === 2) return "PREV";
-  return "KEEP";
+  if (d.dispose === 0) return "KEEP";
+  return `BAD${d.dispose}`;
+}
+
+const STAGE_LABELS = {
+  fctl_crc: "fcTL_CRC",
+  illegal_dispose: "非法处置码",
+  bad_region: "帧区域非法",
+  out_of_canvas: "超出画布",
+  crc: "块CRC",
+  inflate: "zlib 解压",
+  scanline_length: "扫描线长度",
+  bad_filter: "非法滤波器",
+  no_data: "无像素数据",
+  bad_fdat: "fdAT 序列号",
+};
+
+function stageLabel(code) {
+  return STAGE_LABELS[code] || code || "error";
 }
 
 function applyReport(aid, report, keepIndex = false) {
@@ -234,59 +252,108 @@ function renderFrameList(r) {
     btn.type = "button";
     btn.className = "frame-item";
     btn.dataset.index = String(f.index);
-    const damaged = f.status !== "ok";
-    const dotClass = damaged ? "damaged" : f.has_unknown_display || f.has_unknown_post ? "unknown" : "";
+    const pixelDamaged = f.status !== "ok";
+    const ci = f.control_issue;
+    const dotClass = pixelDamaged
+      ? "damaged"
+      : ci
+        ? "control"
+        : f.has_unknown_display || f.has_unknown_post
+          ? "unknown"
+          : "";
+    let badgeClass = "ok";
+    let badgeText = "正常";
+    if (pixelDamaged) {
+      badgeClass = "bad";
+      badgeText = ci && ci.code === "fctl_crc" ? "fcTL CRC坏" : "缺损";
+    } else if (ci) {
+      badgeClass = "control";
+      badgeText = ci.code === "illegal_dispose" ? "处置码非法" : "控制块";
+    }
     const c = f.control;
-    const sub = c
-      ? `${c.width}×${c.height}@(${c.x},${c.y}) · ${disposeShort(c)} · ${c.delay_ms ?? "?"}ms`
-      : "整幅";
+    let sub = "整幅";
+    if (c) {
+      sub = `${c.width}×${c.height}@(${c.x},${c.y}) · ${disposeShort(c)} · ${c.delay_ms ?? "?"}ms`;
+      if (c.crc_ok === false) sub += " · fcTL-CRC坏";
+      if (c.dispose_valid === false) sub += ` · dispose=${c.dispose}非法`;
+    }
     btn.innerHTML = `
       <span class="frame-dot ${dotClass}"></span>
       <span class="frame-meta">
         <span class="fidx">帧 #${f.index} <span class="muted" style="font-weight:400">/ 第${f.ordinal}帧</span></span>
         <span class="fsub">${escapeHtml(sub)}</span>
       </span>
-      <span class="frame-badge ${damaged ? "bad" : "ok"}">${damaged ? "缺损" : "正常"}</span>`;
+      <span class="frame-badge ${badgeClass}">${badgeText}</span>`;
     btn.addEventListener("click", () => selectFrame(f.index));
     els.frameList.appendChild(btn);
   }
 }
 
 function renderProblemList(r) {
-  const bad = r.frames.filter((f) => f.status !== "ok");
+  const bad = r.frames.filter((f) => f.status !== "ok" || f.control_issue);
   els.problemCount.textContent = String(bad.length);
   if (!bad.length) {
-    els.problemList.innerHTML = `<div class="problem-empty">✓ 所有帧像素块校验通过，未发现缺损帧。</div>`;
+    els.problemList.innerHTML = `<div class="problem-empty">✓ 所有帧 fcTL 控制块与像素块校验通过，未发现问题帧。</div>`;
     return;
   }
   els.problemList.innerHTML = "";
   for (const f of bad) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "problem-item";
+    const ci = f.control_issue;
+    const controlOnly = f.status === "ok" && ci;
+    btn.className = "problem-item" + (controlOnly ? " control-issue" : "");
+    const headCode = ci && (f.status === "ok" || ci.code === "fctl_crc")
+      ? stageLabel(ci.code)
+      : stageLabel(f.error && f.error.stage);
+    const headColor = controlOnly ? "#ffd45e" : "#ff8a7a";
+    const message = (ci && ci.message) || (f.error && f.error.message) || "";
+    const tag = ci ? `<span class="p-kind ${controlOnly ? "warn" : "bad"}">fcTL 控制块</span>` : "";
     btn.innerHTML = `
-      <div class="phead"><span>帧 #${f.index}</span><span style="color:#ff8a7a">${escapeHtml(f.error.stage || "error")}</span></div>
-      <div class="pmsg">${escapeHtml(f.error.message || "")}</div>`;
+      <div class="phead"><span>帧 #${f.index} ${tag}</span><span style="color:${headColor}">${escapeHtml(headCode)}</span></div>
+      <div class="pmsg">${escapeHtml(message || "")}</div>`;
     btn.addEventListener("click", () => selectFrame(f.index));
     els.problemList.appendChild(btn);
   }
 }
 
 function renderNarrative(r) {
-  const bad = r.frames.filter((f) => f.status !== "ok");
   const steps = [];
-  steps.push(`<div class="step"><span class="num">1</span><div>在左侧输入<b>原帧号</b>或用 <b>← →</b> 逐帧跳看；主图始终是<b>整幅合成 PNG</b>，无需导出全片。</div></div>`);
-  if (bad.length) {
-    const ids = bad.map((f) => `#${f.index}`).join("、");
-    steps.push(`<div class="step"><span class="num">2</span><div>本样片问题帧：<b class="warn-text">${escapeHtml(ids)}</b>。其 fcTL 覆盖区域以红/琥珀斜纹标为<b>未知</b>，右侧列出校验原因。</div></div>`);
-    const recovered = r.frames.find((f) => f.status === "ok" && !f.has_unknown_display &&
-      f.unknown_post.length && f.unknown_post.some((u) => bad.some((b) => b.region.x === u.x && b.region.y === u.y)));
-    if (recovered) {
-      steps.push(`<div class="step"><span class="num">3</span><div>跳转到 <b>帧 #${recovered.index}</b> 的“播放态整幅”：后续全幅帧已补齐未知区域，预览恢复完整。</div></div>`);
-      steps.push(`<div class="step"><span class="num">4</span><div>再切到 <b>“还原后画布”</b>：该帧 dispose=PREVIOUS 会还原到渲染前快照，<span class="warn-text">局部坏区仍为未知</span>——这正是需要重导的局部帧。</div></div>`);
+  steps.push(`<div class="step"><span class="num">1</span><div>在左侧输入<b>原帧号</b>或用 <b>← →</b> 逐帧跳看；主图始终是<b>整幅合成 PNG</b>，无需导出全片。两种视图与右侧逐帧报告同源。</div></div>`);
+
+  const crcFrames = r.frames.filter((f) => f.control_issue && f.control_issue.code === "fctl_crc");
+  const illegalFrames = r.frames.filter((f) => f.control_issue && f.control_issue.code === "illegal_dispose");
+  const pixelBad = r.frames.filter((f) => f.status !== "ok" && !(f.control_issue && f.control_issue.code === "fctl_crc"));
+
+  if (crcFrames.length) {
+    const ids = crcFrames.map((f) => `#${f.index}`).join("、");
+    const f = crcFrames[0];
+    steps.push(`<div class="step"><span class="num">2</span><div><b class="warn-text">fcTL CRC 不符</b>：帧 ${ids} 的控制块长度正常但 CRC 对不上，几何与处置不可信——该帧<b>播放态和还原后都把整幅画布标为未知</b>（红/琥珀斜纹），诊断卡给出存储/实算 CRC。</div></div>`);
+    const restorer = r.frames.find((g) => g.index > f.index && g.control && g.control.dispose === 2 &&
+      g.unknown_post.some((u) => u.x === 0 && u.y === 0 && u.width === r.canvas.width && u.height === r.canvas.height));
+    if (restorer) {
+      steps.push(`<div class="step"><span class="num">3</span><div>跳到 <b>帧 #${restorer.index}</b> 的「播放态整幅」：后续全幅好帧 SOURCE 覆盖，整幅恢复；再切「还原后画布」，其 PREVIOUS 会恢复该帧播放前的画布与未知区——<span class="warn-text">整幅斜纹再次出现</span>。</div></div>`);
     }
-  } else {
-    steps.push(`<div class="step"><span class="num">2</span><div>所有帧校验通过。可切换<b>“还原后画布”</b>核对 BACKGROUND 清空与 PREVIOUS 还原行为；正常样片的 B 槽位会被清空、C 槽位会还原到底图。</div></div>`);
+  }
+
+  if (illegalFrames.length) {
+    const f = illegalFrames[0];
+    steps.push(`<div class="step"><span class="num">${crcFrames.length ? 3 : 2}</span><div><b class="warn-text">处置码非法</b>：帧 <b>#${f.index}</b> 的 fcTL CRC、帧区域、像素流都正常，仅 dispose=${f.control.dispose} 不合法。该帧<b>播放图与「本帧原始像素 PNG」仍可看</b>。</div></div>`);
+    steps.push(`<div class="step"><span class="num">${crcFrames.length ? 4 : 3}</span><div>在 <b>#${f.index}</b> 切到「还原后画布」：帧区域内只有在<b>保留 / 清空 / 还原</b>三种合法处置下 RGBA 完全一致的像素照常显示（本例为透明交集窗），其余标未知；区域外沿用原画布。</div></div>`);
+    const clearFrame = r.frames.find((g) => g.control && g.control.dispose === 1 && g.index > f.index);
+    const prevFrame = r.frames.find((g) => g.control && g.control.dispose === 2 && g.index > f.index);
+    if (clearFrame || prevFrame) {
+      steps.push(`<div class="step"><span class="num">${crcFrames.length ? 5 : 4}</span><div>后续好帧按原规则处理：${clearFrame ? `<b>#${clearFrame.index}</b> BACKGROUND 清空槽位；` : ""}${prevFrame ? `<b>#${prevFrame.index}</b> PREVIOUS 还原播放前画布。可反复跳看任意原帧核对。` : ""}</div></div>`);
+    }
+  }
+
+  if (pixelBad.length) {
+    const ids = pixelBad.map((f) => `#${f.index}`).join("、");
+    steps.push(`<div class="step"><span class="num">${2 + (crcFrames.length ? 1 : 0) + (illegalFrames.length ? 2 : 0)}</span><div>像素流损坏帧：<b class="warn-text">${ids}</b> 的 fcTL/分块 CRC 可能正常但 zlib/扫描线失败，仅其帧区域标未知；后续 SOURCE 好帧可补齐，PREVIOUS 还原可能让未知区复现。</div></div>`);
+  }
+
+  if (!crcFrames.length && !illegalFrames.length && !pixelBad.length) {
+    steps.push(`<div class="step"><span class="num">2</span><div>所有帧的 fcTL 与像素块校验通过。可切换<b>“还原后画布”</b>核对 BACKGROUND 清空与 PREVIOUS 还原行为；正常样片的槽位会被清空/还原。</div></div>`);
   }
   els.narrativeHint.innerHTML = steps.join("");
 }
@@ -358,14 +425,30 @@ function loadFrameImage() {
 
 function renderFrameCaption(f) {
   const c = f.control;
+  const ci = f.control_issue;
   const tags = [];
-  tags.push(`<span class="cap-tag ${f.status === "ok" ? "ok" : "bad"}">${f.status === "ok" ? "像素块校验通过" : "像素块校验失败"}</span>`);
+  if (f.status === "ok") {
+    tags.push(`<span class="cap-tag ok">像素块校验通过</span>`);
+  } else if (ci && ci.code === "fctl_crc") {
+    tags.push(`<span class="cap-tag bad">fcTL 控制块 CRC 不符</span>`);
+  } else {
+    tags.push(`<span class="cap-tag bad">像素块校验失败 · ${escapeHtml(stageLabel(f.error && f.error.stage))}</span>`);
+  }
   if (c) {
     tags.push(`<span class="cap-item">帧区域 <span class="mono">${c.width}×${c.height} @ (${c.x}, ${c.y})</span></span>`);
     tags.push(`<span class="cap-item">延迟 <span class="mono">${c.delay_ms ?? "?"} ms</span></span>`);
-    tags.push(`<span class="cap-tag info">${escapeHtml(c.dispose_label)}</span>`);
+    if (c.dispose_valid === false) {
+      tags.push(`<span class="cap-tag bad" title="APNG 仅允许 dispose=0/1/2；该值非法，还原后按三处置交集判定">非法处置码 ${c.dispose}</span>`);
+    } else {
+      tags.push(`<span class="cap-tag info">${escapeHtml(c.dispose_label)}</span>`);
+    }
     tags.push(`<span class="cap-tag info">${escapeHtml(c.blend_label)}</span>`);
-    if (!c.crc_ok) tags.push(`<span class="cap-tag bad">fcTL CRC 异常</span>`);
+    if (!c.crc_ok) {
+      tags.push(`<span class="cap-tag bad" title="存储 CRC 0x${(c.crc_stored ?? 0).toString(16).padStart(8, "0").toUpperCase()} / 实算 0x${(c.crc_calc ?? 0).toString(16).padStart(8, "0").toUpperCase()}">fcTL CRC 异常</span>`);
+    }
+  }
+  if (ci && ci.code === "illegal_dispose") {
+    tags.push(`<span class="cap-tag warn">还原后=三处置交集</span>`);
   }
   if (state.mode === "post") {
     tags.push(`<span class="cap-tag warn">当前为应用 dispose 后的还原画布</span>`);
@@ -373,18 +456,56 @@ function renderFrameCaption(f) {
   els.frameCaption.innerHTML = tags.join("");
 }
 
+function hex8(n) {
+  return "0x" + Number(n || 0).toString(16).padStart(8, "0").toUpperCase();
+}
+
 function renderDiagnose(f) {
+  const ci = f.control_issue;
+
+  // 控制块 CRC 不符：整幅未知，最高优先级的控制块问题。
+  if (ci && ci.code === "fctl_crc" && f.control) {
+    const c = f.control;
+    els.diagnoseBody.innerHTML = `
+      <div class="diag-bad">
+        <div class="diag-title">⚠ 帧 #${f.index} 的 fcTL 帧控制块 CRC 不符 <code>${escapeHtml(ci.code)}</code></div>
+        <p>${escapeHtml(ci.message || "")}</p>
+        <div class="diag-region">fcTL 长度：${ci.chunk_length ?? 26} 字节（正常） · 存储 CRC：${hex8(c.crc_stored)} · 实算 CRC：${hex8(c.crc_calc)}</div>
+        <div class="diag-region">处置后果：控制块中的区域/处置码不可信 → <b>播放态与还原后都把整幅画布（${state.report.canvas.width}×${state.report.canvas.height}）标为未知</b>。</div>
+        <div class="diag-hint">本帧不产出可信像素，原始帧 PNG 返回 409。后续好帧按 SOURCE 覆盖/清空规则继续；若后续帧 dispose=PREVIOUS，会恢复其播放前的画布与未知区（本例即整幅未知复现）。</div>
+      </div>`;
+    return;
+  }
+
+  // 只有处置码非法：像素与播放态可信，post 视图走三处置交集。
+  if (ci && ci.code === "illegal_dispose") {
+    els.diagnoseBody.innerHTML = `
+      <div class="diag-warn">
+        <div class="diag-title">⚠ 帧 #${f.index} 的 fcTL 处置码非法 <code>${escapeHtml(ci.code)}</code><span class="code-value">dispose = ${ci.value ?? (f.control && f.control.dispose)}</span></div>
+        <p>${escapeHtml(ci.message || "")}</p>
+        <div class="diag-rule">还原后画布按三种<b>合法</b>处置逐像素求交集：
+          <span class="rule-chip">0 NONE 保留 → 本帧渲染像素</span>
+          <span class="rule-chip">1 BACKGROUND 清空 → (0,0,0,0)</span>
+          <span class="rule-chip">2 PREVIOUS 还原 → 渲染前画布</span>
+          三者 RGBA 完全一致的像素照常显示，其余标为未知斜纹；帧区域外沿用原画布。
+        </div>
+        <div class="diag-hint">✓ 该帧 fcTL CRC、帧区域与像素流均正常：切到「播放态整幅」可正常看合成图，右上「本帧原始像素 PNG」也可直接打开。</div>
+      </div>`;
+    return;
+  }
+
   if (f.status === "ok") {
     els.diagnoseBody.innerHTML = `
       <div class="diag-ok">
         <span style="font-size:18px">✓</span>
         <div>
           <b>帧 #${f.index} 校验通过。</b><br/>
-          <span class="muted">${f.data_chunks.length} 个像素数据块 CRC 正常，zlib 解压与 ${f.region.width}×${f.region.height} RGBA 扫描线反滤波均通过。</span>
+          <span class="muted">${f.data_chunks.length} 个像素数据块 CRC 正常，fcTL 控制块 CRC 与处置码合法，zlib 解压与 ${f.region.width}×${f.region.height} RGBA 扫描线反滤波均通过。</span>
         </div>
       </div>`;
     return;
   }
+
   const r = f.region;
   els.diagnoseBody.innerHTML = `
     <div class="diag-bad">
@@ -401,18 +522,20 @@ function currentRects(f) {
 
 function renderUnknownList(f) {
   const rects = currentRects(f);
+  const exactPx = state.mode === "post" ? f.unknown_pixels_post : f.unknown_pixels_display;
   if (!rects.length) {
     els.unknownList.innerHTML = `<div class="rect-empty">✓ 当前视图整幅预览完整，无未知区域。</div>`;
     return;
   }
-  els.unknownList.innerHTML = rects
+  const summary = `<div class="rect-summary">共 <b>${exactPx ?? rects.reduce((n, u) => n + u.width * u.height, 0)}</b> 个未知像素 · ${rects.length} 个连通外接矩形（虚线框）</div>`;
+  els.unknownList.innerHTML = summary + rects
     .map((u) => `
       <div class="rect-item">
         <span style="display:inline-flex;align-items:center;gap:8px">
           <span class="swatch"></span>
           <span>${u.width}×${u.height} @ (${u.x},${u.y})</span>
         </span>
-        <span class="muted">${u.width * u.height} px</span>
+        <span class="muted">${u.width * u.height} px（框面积）</span>
       </div>`)
     .join("");
 }
@@ -467,11 +590,13 @@ window.addEventListener("keydown", (e) => {
 /* 原始帧下载：坏帧时拦截并提示 */
 els.rawFrameLink.addEventListener("click", async (e) => {
   const f = state.report && state.report.frames[state.index];
-  if (!f || f.status === "ok") return; // 正常走浏览器默认导航
+  if (!f || f.status === "ok") return; // 正常走浏览器默认导航（含仅处置码非法的帧）
   e.preventDefault();
+  const reason = (f.control_issue && f.control_issue.message) || (f.error && f.error.message) || "";
+  const code = (f.control_issue && f.control_issue.code) || (f.error && f.error.stage) || "frame_unavailable";
   showError(
     "frame_pixel_unavailable",
-    `帧 #${state.index} 的像素块校验失败（${f.error.stage}）：${f.error.message}`
+    `帧 #${state.index} 无法提供原始像素（${code}）：${reason}`
   );
 });
 

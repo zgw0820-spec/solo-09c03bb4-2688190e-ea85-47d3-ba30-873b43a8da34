@@ -108,8 +108,8 @@
   </main>
 
   <footer class="footer">
-    <span>引擎：自研 APNG 分块/CRC/zlib/PNG 滤波校验 + APNG dispose 合成；Pillow 编码预览。</span>
-    <span>容器级错误（签名/截断）整份报错；帧级像素块失败仅标记该帧区域为未知。</span>
+    <span>引擎：自研 APNG 分块/CRC/zlib/PNG 滤波校验 + fcTL 控制块核查 + APNG dispose 合成；Pillow 编码预览。</span>
+    <span>fcTL CRC 不符 → 两视图整幅未知；非法处置码 → 播放/原始可看、还原后三处置交集；容器级错误整份报错。</span>
   </footer>
 
   <script src="/static/app.js"></script>

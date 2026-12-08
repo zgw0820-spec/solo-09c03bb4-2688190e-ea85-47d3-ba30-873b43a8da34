@@ -98,6 +98,7 @@ h2 .hint { font-size: 11px; font-weight: 400; color: var(--muted); }
 }
 .tag.normal { background: rgba(47, 191, 113, 0.18); color: #5fe0a0; }
 .tag.damaged { background: rgba(255, 193, 7, 0.18); color: #ffd45e; }
+.tag.control { background: rgba(255, 152, 0, 0.20); color: #ffb84d; }
 .tag.fatal { background: var(--bad-soft); color: #ff8a7a; }
 .tag.sample { background: var(--accent-soft); color: #9cc0ff; }
 
@@ -165,6 +166,7 @@ h2 .hint { font-size: 11px; font-weight: 400; color: var(--muted); }
 .frame-item.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px rgba(79, 140, 255, 0.35); }
 .frame-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); flex: none; }
 .frame-dot.damaged { background: var(--bad); box-shadow: 0 0 8px rgba(231, 76, 60, 0.8); }
+.frame-dot.control { background: #ff9800; box-shadow: 0 0 8px rgba(255, 152, 0, 0.8); }
 .frame-dot.unknown { background: var(--warn); }
 .frame-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .frame-meta .fidx { font-family: var(--mono); font-weight: 700; font-size: 13px; }
@@ -172,6 +174,7 @@ h2 .hint { font-size: 11px; font-weight: 400; color: var(--muted); }
 .frame-badge { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
 .frame-badge.ok { background: rgba(47, 191, 113, 0.16); color: #5fe0a0; }
 .frame-badge.bad { background: var(--bad-soft); color: #ff8a7a; }
+.frame-badge.control { background: rgba(255, 152, 0, 0.18); color: #ffb84d; }
 
 /* ---------- summary dl ---------- */
 .summary-dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; font-size: 12px; }
@@ -259,8 +262,43 @@ h2 .hint { font-size: 11px; font-weight: 400; color: var(--muted); }
   color: #ffb4ab; padding: 1px 7px; border-radius: 6px; font-family: var(--mono); font-size: 11.5px; margin: 2px 0;
 }
 .diag-bad p { margin: 6px 0 0; color: #ffd9d4; }
-.diag-region { margin-top: 8px; font-family: var(--mono); font-size: 12px; color: #ffc7c0; }
-.diag-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.diag-region { margin-top: 8px; font-family: var(--mono); font-size: 12px; color: #ffc7c0; line-height: 1.6; }
+.diag-hint { margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+/* fcTL 控制块警告（处置码非法等“像素仍可用”的控制块问题） */
+.diag-warn {
+  background: rgba(255, 152, 0, 0.10);
+  border: 1px solid rgba(255, 152, 0, 0.55);
+  border-radius: 10px; padding: 12px;
+}
+.diag-warn .diag-title { color: #ffc46b; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.diag-warn code {
+  display: inline-block; background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 152, 0, 0.45);
+  color: #ffd08a; padding: 1px 7px; border-radius: 6px; font-family: var(--mono); font-size: 11.5px; margin: 2px 0;
+}
+.diag-warn p { margin: 6px 0 0; color: #ffe7c2; line-height: 1.6; }
+.diag-warn .code-value { font-family: var(--mono); font-size: 12px; color: #ffd08a; }
+.diag-rule {
+  margin-top: 8px; font-size: 12px; color: #ffe7c2; line-height: 1.9;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.rule-chip {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  background: rgba(255, 193, 7, 0.14); border: 1px solid rgba(255, 193, 7, 0.35);
+  font-family: var(--mono); font-size: 11px; color: #ffd45e;
+}
+
+.problem-item.control-issue { border-color: rgba(255, 152, 0, 0.45); }
+.problem-item.control-issue:hover { border-color: #ff9800; background: #2a2114; }
+.problem-item .p-kind {
+  font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+  margin-left: 6px; vertical-align: 1px;
+}
+.problem-item .p-kind.bad { background: var(--bad-soft); color: #ff8a7a; }
+.problem-item .p-kind.warn { background: rgba(255, 152, 0, 0.18); color: #ffb84d; }
+
+.rect-summary { font-size: 11.5px; color: var(--muted); padding: 2px 2px 6px; line-height: 1.5; }
+.rect-summary b { color: #ffd45e; font-family: var(--mono); }
 
 /* ---------- right lists ---------- */
 .rect-list { display: flex; flex-direction: column; gap: 6px; }

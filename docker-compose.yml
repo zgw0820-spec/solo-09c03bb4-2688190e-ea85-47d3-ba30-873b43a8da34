@@ -3,12 +3,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: apng-inspector:1.0.0
+    image: apng-inspector:1.1.0
     container_name: apng-inspector
     ports:
       - "8000:8000"
     volumes:
-      # 随仓库附带的正常 / 截断 / 坏帧还原 / 坏签名样片，只读挂载。
+      # 随仓库附带的完好对照 / 两类 fcTL 坏样片（CRC 不符、非法处置码）/
+      # 像素坏帧叙事 / 截断 / 坏签名，只读挂载。
       - ./samples:/app/samples:ro
     environment:
       - APNG_STATIC_DIR=/app/static
